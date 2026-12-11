@@ -37,7 +37,10 @@ def args_for_func(func, raw_args):
     params = sig.parameters
     param_list = list(params.values())
     kw = {}
-    if param_list and param_list[-1].annotation == typing.List[str]:
+    if param_list and param_list[-1].annotation in (
+        typing.List[str],
+        typing.Sequence[str],
+    ):
         last_arg_name = param_list[-1].name
     else:
         last_arg_name = None

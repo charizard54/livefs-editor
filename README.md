@@ -251,6 +251,32 @@ install is done offline.
 This calls `resign-pool` so do read the note about GPG in the
 description of that action.
 
+### download-repository-packages
+
+**arguments**: `source_root`, `packages` (optional list)
+
+Download packages from the deb822 repositories in
+`source_root/etc/apt/sources.list.d`, together with their hard dependencies.
+The repositories must already be configured in the base layer and their
+signed APT indexes refreshed. By default, download all indexed packages for
+the ISO architecture and `all`. To select packages, pass names in the form
+`package[:architecture][=version]`; omitting the version selects all indexed
+versions matching that name and architecture.
+Private repository credentials are read from `source_root/etc/apt/auth.conf.d`.
+The downloaded packages remain in the edit context for the following action.
+
+This action preserves distinct package versions and rejects conflicting
+checksums. It requires `python3-apt`, `python3-debian`, `apt-utils`, and
+`aptitude` for dependency resolution. It does not install packages and may
+require substantial disk space.
+
+### add-downloaded-repository-packages-to-pool
+
+Add packages downloaded by `download-repository-packages` to the ISO
+repository, then reindex and sign it as `add-debs-to-pool` does. Call this
+after `download-repository-packages`. Callers must separately remove any
+temporary APT sources and credentials.
+
 ### add-packages-to-pool
 
 **argument**: `packages` (list of package names)
@@ -297,11 +323,77 @@ Execute `<cmd>` in a namespace that contains the context object as
 
 ### replace-kernel
 
-**argument**: `<flavor>`
+**arguments**: `flavor`, `preserve_layers` (optional, default: `false`)
 
 Modify the ISO so the kernel installed via the metapackage
 `linux-<flavor>` will be used to boot the ISO and be installed in the
 target system.
+
+Set `preserve_layers: true` to append the new kernel to the full existing
+live filesystem stack rather than replacing the layer that contains the old
+kernel. This requires a layered ISO whose initramfs selects the stack. The
+original layers are left in place, and the new initramfs selects the appended
+layer.
+
+### disable-media-sources and restore-media-sources
+
+Temporarily disable deb822 ISO media APT sources while replacing a kernel.
+Call `disable-media-sources` before `replace-kernel` and
+`restore-media-sources` afterwards. Restoration verifies the rebuilt
+repository signature, separates media URIs from any non-media URIs in the
+same source stanza, and enables the media sources using the custom ISO
+signing key. Legacy media sources are not supported.
+
+### validate-iso
+
+**arguments**: `suite`, `architecture`
+
+Fail if the source ISO does not match the requested suite and architecture.
+
+### set-apt-auth-dir
+
+**argument**: `path`
+
+Use the absolute host directory `path` for APT cache authentication. This
+does not copy credentials into the live filesystem; callers must separately
+manage any credentials needed by chrooted commands and remove them afterwards.
+
+### copy-apt-source
+
+**arguments**: `source`, `key_root`, `dest`
+
+Copy a deb822 source to `dest`, replacing its absolute `Signed-By` key paths
+with exported public keys. Resolve key paths under `key_root`; they must
+remain inside its `etc/apt` directory. Paths for `source` and `dest` use the
+same conventions as `cp`.
+
+### add-apt-configuration and remove-apt-configuration
+
+**arguments** to `add-apt-configuration`: `source_root`, `cleanup_file`
+
+Add deb822 sources and authentication files from `source_root/etc/apt` to
+the base layer. Public signing keys are embedded in the sources, and the
+host authentication directory is configured for APT cache operations.
+The cleanup file lists absolute paths under `/etc/apt`, one per line.
+Call `remove-apt-configuration` after installing packages to remove those
+paths from the base layer. Any credentials not listed in the cleanup file
+remain in the resulting image.
+
+### set-installer-kernel
+
+**argument**: `package`
+
+Set the default kernel package in `casper/install-sources.yaml`.
+
+### ensure-multipath-bindings
+
+Create a multipath bindings header in the base layer if the bindings file is
+missing or empty. Existing nonempty bindings are left unchanged.
+
+### update-media-checksums
+
+Regenerate `md5sum.txt` after the other repack hooks. Place this action
+before actions that modify the ISO so its hook runs last.
 
 ### mount-all-squashfses
 

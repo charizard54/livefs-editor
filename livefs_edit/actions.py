@@ -17,7 +17,6 @@
 import code
 import contextlib
 import enum
-import functools
 import glob
 import gzip
 import os
@@ -29,40 +28,7 @@ import subprocess
 from typing import List, Optional, Tuple
 import yaml
 
-
-ACTIONS = {}
-
-
-def cached(func):
-
-    key = func.__name__
-
-    @functools.wraps(func)
-    def impl(ctxt, **kw):
-        if key in ctxt._cache:
-            return ctxt._cache[key]
-        else:
-            r = ctxt._cache[key] = func(ctxt, **kw)
-            return r
-
-    return impl
-
-
-def register_action(*, cache=False):
-    def decorator(func):
-        name = func.__name__.replace('_', '-')
-
-        @functools.wraps(func)
-        def impl(ctxt, **kw):
-            with ctxt.logged(f"running {name} with arguments {kw}"):
-                return func(ctxt, **kw)
-
-        if cache:
-            impl = cached(impl)
-
-        ACTIONS[func.__name__.replace('_', '-')] = impl
-        return impl
-    return decorator
+from .action_registry import ACTIONS, cached, register_action
 
 
 class LayerfsLoc(enum.Enum):
@@ -483,7 +449,7 @@ def add_debs_to_pool(ctxt, debs: List[str] = ()):
     release = ctxt.p(f'new/iso/dists/{dist}/Release')
     with open(release) as o:
         old = deb822.Deb822(o)
-    for p in release, release + '.gpg':
+    for p in release, release + '.gpg', ctxt.p(f'new/iso/dists/{dist}/InRelease'):
         rm_f(p)
     cp = ctxt.run(
         [
@@ -495,6 +461,8 @@ def add_debs_to_pool(ctxt, debs: List[str] = ()):
     # apt-ftparchive release is ctxt.run, but it can be deleted now.
     os.unlink(packages)
     new = deb822.Deb822(cp.stdout)
+    for field in ('MD5Sum', 'SHA1', 'SHA512'):
+        old.pop(field, None)
     for k in old:
         if k in new:
             old[k] = new[k]
@@ -511,6 +479,9 @@ def cache_for_dir(ctxt, dir):
         apt_pkg.config.clear(key)
     apt_pkg.config["Dir"] = dir
     apt_pkg.init_config()
+    auth_dir = ctxt._cache.get('apt_auth_dir', os.environ.get("LIVEFS_APT_AUTH_DIR"))
+    if auth_dir:
+        apt_pkg.config['Dir::Etc::netrcparts'] = auth_dir
     apt_pkg.config["APT::Architecture"] = ctxt.get_arch()
     apt_pkg.config["APT::Architectures"] = ctxt.get_arch()
     apt_pkg.init_system()
@@ -662,143 +633,6 @@ def add_apt_repository(ctxt, repo):
 
 
 @register_action()
-def replace_kernel(ctxt, flavor):
-    meta_pkg = 'linux-' + flavor
-    layerfs_path = get_layerfs_path(ctxt)[0]
-    squash_names = get_squash_names(ctxt)
-    base = ctxt.edit_squashfs(get_squash_names(ctxt)[0])
-
-    # Update apt lists in the base layer.
-    cache = cache_for_dir(ctxt, base)
-    from apt.progress.text import AcquireProgress
-    with ctxt.logged(
-            '** updating apt lists... **',
-            '** updating apt lists done **'):
-        cache.update(AcquireProgress())
-
-    if layerfs_path:
-        # Find layers below the one that adds the kernel.
-        below_kernel = [base]
-        for squash_name in squash_names:
-            squash_mount = ctxt.mount_squash(squash_name)
-            modules_dir = squash_mount.p('usr/lib/modules')
-            if os.path.exists(modules_dir):
-                if os.listdir(modules_dir) != []:
-                    break
-            below_kernel.append(squash_mount)
-        else:
-            raise Exception("cannot find layer that includes kernel")
-    else:
-        below_kernel = [base] + [
-            ctxt.mount_squash(squash) for squash in squash_names[1:]
-            ]
-
-    # Create a new overlay to install kernel in.  In a layered ISO this will be
-    # a new layer, in an older one we pull the kernel, initrd, and modules out
-    # of it.
-    new_kernel_layer = ctxt.add_overlay(below_kernel)
-    ctxt.add_sys_mounts(new_kernel_layer.p())
-
-    # Add the initramfs config for the new layer.
-    script = f'''
-#!/bin/sh
-case $1 in
-prereqs) exit 0;;
-esac
-
-echo {meta_pkg} > /run/kernel-meta-package
-'''
-    if layerfs_path is None:
-        script += '''
-mkdir -p $rootmnt/usr/lib/modules
-mount $rootmnt/cdrom/casper/extras/modules.squashfs-custom \
-      $rootmnt/usr/lib/modules
-mkdir -p /run/systemd/system/usr-lib-modules.mount.d
-echo '[Mount]' >> /run/systemd/system/usr-lib-modules.mount.d/lazy.conf
-echo 'LazyUnmount=yes' >> /run/systemd/system/usr-lib-modules.mount.d/lazy.conf
-'''
-
-    new_kernel_layer.write(
-        'etc/initramfs-tools/scripts/init-bottom/live-server',
-        script)
-    os.chmod(
-        new_kernel_layer.p(
-            'etc/initramfs-tools/scripts/init-bottom/live-server'),
-        0o755)
-    new_kernel_layer.write(
-        'etc/initramfs-tools/conf.d/casperize.conf',
-        'export CASPER_GENERATE_UUID=1\n')
-    if layerfs_path is not None:
-        new_kernel_layer.write(
-            'etc/initramfs-tools/conf.d/default-layer.conf',
-            f'LAYERFS_PATH={squash_name}.squashfs\n')
-
-    # Add any missing packages to the pool.
-    cache = cache_for_dir(ctxt, new_kernel_layer.p())
-    cache[meta_pkg].mark_install()
-    debs = download_missing_pool_debs(ctxt, cache)
-    add_debs_to_pool(ctxt, debs=debs)
-
-    # Set up new layer to get packages from pool (the changes to the
-    # apt config and status will just be deleted from the layer later)
-    ctxt.add_mount(
-        None, ctxt.p('new/iso'), new_kernel_layer.p('mnt'), options='bind')
-    os_release = new_kernel_layer.p('etc/os-release')
-    codename = ctxt.run(
-        ['bash', '-c', f'source {os_release}; echo $VERSION_CODENAME'],
-        stdout=subprocess.PIPE, encoding='utf-8').stdout.strip()
-    new_kernel_layer.write(
-        'etc/apt/sources.list',
-        f'deb [check-date=no] file:///mnt {codename} main restricted\n',
-        )
-    ctxt.run(['chroot', new_kernel_layer.p(), 'apt-get', 'update'])
-
-    # Install the new kernel.
-    env = os.environ.copy()
-    env['DEBIAN_FRONTEND'] = 'noninteractive'
-    env['LANG'] = 'C.UTF-8'
-    ctxt.run(
-        ['chroot', new_kernel_layer.p(), 'apt-get', 'install', '-y', meta_pkg],
-        env=env)
-
-    # Fish the kernel and initrd out and put them in the right place
-    # on the ISO.
-    [old_kernel] = glob.glob(ctxt.p('old/iso/casper/vmlinu?'))
-    [kernel] = glob.glob(new_kernel_layer.p(f'boot/vmlinu?-*{flavor}*'))
-    [initrd] = glob.glob(new_kernel_layer.p(f'boot/initrd.img-*{flavor}*'))
-    ctxt.run([
-        'mv', kernel,
-        ctxt.p('new/iso/casper/' + os.path.basename(old_kernel))])
-    ctxt.run(['mv', initrd, ctxt.p('new/iso/casper/initrd')])
-
-    # Copy the uuid out of the new initrd.
-    initrd_dir = ctxt.tmpdir()
-    ctxt.run(['unmkinitramfs', ctxt.p('new/iso/casper/initrd'), initrd_dir])
-    uuid_conf = get_uuid_conf_path(ctxt)
-    assert uuid_conf is not None
-    ctxt.run(['mv', uuid_conf, ctxt.p('new/iso/.disk/casper-uuid-custom')])
-
-    if layerfs_path is not None:
-        new_squash_name = ctxt.p(f'new/iso/casper/{squash_name}.squashfs')
-
-        def _repack():
-            # Remove the changes to the apt config and status.
-            ctxt.run(['rm', '-rf', f'{new_kernel_layer.upperdir}/var/lib/apt'])
-            ctxt.run(['rm', '-rf', f'{new_kernel_layer.upperdir}/etc/apt'])
-            ctxt.run(['rm', new_squash_name])
-            # Build the new squashfs!
-            ctxt.run(['mksquashfs', new_kernel_layer.upperdir, new_squash_name])
-
-        ctxt.add_pre_repack_hook(_repack)
-    else:
-        ctxt.run([
-            'mksquashfs',
-            new_kernel_layer.p('lib/modules'),
-            ctxt.p('new/iso/casper/extras/modules.squashfs-custom'),
-            ])
-
-
-@register_action()
 def python(ctxt, cmd=None):
     ns = globals().copy()
     ns['ctxt'] = ctxt
@@ -823,3 +657,25 @@ def mount_all_layers(ctxt, target='mounts'):
         squash_names = get_layer_part_names(squash.stem)
         lowers = [ctxt.mount_squash(name) for name in squash_names]
         ctxt.add_overlay(lowers, ctxt.p(f'{target}/{squash.stem}'))
+
+
+# Import action modules to register their handlers and preserve this module's API.
+from .apt_package_actions import (
+    add_downloaded_repository_packages_to_pool,
+    download_repository_packages,
+)
+from .apt_source_actions import (
+    add_apt_configuration,
+    copy_apt_source,
+    disable_media_sources,
+    remove_apt_configuration,
+    restore_media_sources,
+    set_apt_auth_dir,
+)
+from .iso_actions import (
+    ensure_multipath_bindings,
+    set_installer_kernel,
+    update_media_checksums,
+    validate_iso,
+)
+from .kernel_actions import replace_kernel
