@@ -50,21 +50,37 @@ class PackageReportingTests(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, "No binary packages remain"):
                 downloader.download(root / "work", root / "base", root / "apt", "riscv64", excludes=["excluded"])
 
-    def test_report_lists_archive_size_and_dependency(self):
+    def test_report_orders_dependencies_and_labels_possible_dependents(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "large.deb").write_bytes(b"x" * 2048)
             (root / "small.deb").write_bytes(b"x" * 10)
             selected = PackageIdentity("selected", "1", "riscv64")
-            dependency = PackageIdentity("dependency", "2", "all")
             with mock.patch(
-                "livefs_edit.apt_packages.package_identity",
-                side_effect=lambda path: selected if path.name == "small.deb" else dependency,
+                "livefs_edit.apt_packages.subprocess.check_output",
+                side_effect=lambda args, **kw: (
+                    "Package: selected\nVersion: 1\nArchitecture: riscv64\n"
+                    "Depends: virtual-dep (>= 2) | other\n"
+                    if args[-1].endswith("small.deb") else
+                    "Package: dependency\nVersion: 2\nArchitecture: all\n"
+                    "Provides: virtual-dep (= 2)\n"
+                ),
             ):
-                write_package_report(root, root / "report.tsv", {selected})
+                write_package_report(root, root / "report.tsv", {selected}, "riscv64")
             lines = (root / "report.tsv").read_text().splitlines()
-            self.assertEqual(lines[2], "2048\t0.00\tdependency\t2\tall\tdependency")
-            self.assertEqual(lines[3], "10\t0.00\tselected\t1\triscv64\tselected")
+            self.assertEqual(
+                lines[4], "1\t2048\t0.00\tdependency\t2\tall\tdependency\tselected:riscv64=1\t"
+            )
+            self.assertEqual(
+                lines[5], "2\t10\t0.00\tselected\t1\triscv64\tselected\t\tDepends: virtual-dep (>= 2) | other"
+            )
+
+    def test_dependency_cycles_are_grouped_before_dependents(self):
+        from livefs_edit.apt_packages import _dependency_order
+
+        graph = {"a": {"b"}, "b": {"a"}, "c": {"a"}, "d": {"c"}}
+        groups, _ = _dependency_order(graph)
+        self.assertEqual(groups, [["a", "b"], ["c"], ["d"]])
 
 
 if __name__ == "__main__":

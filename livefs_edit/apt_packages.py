@@ -1,4 +1,5 @@
 import hashlib
+import heapq
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -297,20 +298,124 @@ def package_sha256(path):
     return digest.hexdigest()
 
 
-def write_package_report(archive_dir: Path, report_path: Path, selected):
-    rows = []
+def _dependency_order(graph):
+    # Collapse cycles before sorting, so packages outside a cycle are ordered
+    # correctly even when they depend on a cyclic group.
+    reverse = {node: set() for node in graph}
+    for node, dependencies in graph.items():
+        for dependency in dependencies:
+            reverse[dependency].add(node)
+    visited = set()
+    finished = []
+    for node in sorted(graph):
+        if node in visited:
+            continue
+        visited.add(node)
+        stack = [(node, iter(sorted(graph[node])))]
+        while stack:
+            current, neighbours = stack[-1]
+            dependency = next(neighbours, None)
+            if dependency is None:
+                finished.append(current)
+                stack.pop()
+            elif dependency not in visited:
+                visited.add(dependency)
+                stack.append((dependency, iter(sorted(graph[dependency]))))
+    components = []
+    assigned = set()
+    for node in reversed(finished):
+        if node in assigned:
+            continue
+        assigned.add(node)
+        group = []
+        stack = [node]
+        while stack:
+            current = stack.pop()
+            group.append(current)
+            for neighbour in reverse[current]:
+                if neighbour not in assigned:
+                    assigned.add(neighbour)
+                    stack.append(neighbour)
+        components.append(sorted(group))
+    component_of = {node: index for index, group in enumerate(components) for node in group}
+    dependencies = [set() for _ in components]
+    dependents = [set() for _ in components]
+    for node, children in graph.items():
+        parent = component_of[node]
+        for child in children:
+            target = component_of[child]
+            if parent != target:
+                dependencies[parent].add(target)
+                dependents[target].add(parent)
+    ready = [(group[0], index) for index, group in enumerate(components) if not dependencies[index]]
+    heapq.heapify(ready)
+    ordered = []
+    while ready:
+        _, index = heapq.heappop(ready)
+        ordered.append(components[index])
+        for parent in dependents[index]:
+            dependencies[parent].remove(index)
+            if not dependencies[parent]:
+                heapq.heappush(ready, (components[parent][0], parent))
+    return ordered, reverse
+
+
+def write_package_report(archive_dir: Path, report_path: Path, selected, architecture):
+    from debian.deb822 import Deb822
+    import apt_pkg
+
+    apt_pkg.init_system()
+    packages = {}
+    providers = {}
     for path in archive_dir.glob("*.deb"):
-        identity = package_identity(path)
-        rows.append((path.stat().st_size, identity, "selected" if identity in selected else "dependency"))
-    rows.sort(key=lambda row: (-row[0], row[1]))
+        control = Deb822(subprocess.check_output(
+            ["dpkg-deb", "--field", str(path)], encoding="utf-8"))
+        identity = PackageIdentity(*(control[field] for field in ("Package", "Version", "Architecture")))
+        if identity in packages:
+            raise ValueError(f"Duplicate downloaded package identity: {identity}")
+        packages[identity] = (path.stat().st_size, control)
+        providers.setdefault(identity.name, []).append((identity, identity.version))
+        for alternatives in apt_pkg.parse_depends(control.get("Provides", ""), False, architecture):
+            for name, version, _ in alternatives:
+                providers.setdefault(name, []).append((identity, version))
+
+    graph = {identity: set() for identity in packages}
+    for identity, (_, control) in packages.items():
+        for field in ("Pre-Depends", "Depends"):
+            for alternatives in apt_pkg.parse_depends(control.get(field, ""), False, architecture):
+                for name, version, operator in alternatives:
+                    name, _, qualifier = name.partition(":")
+                    for candidate, provided_version in providers.get(name, ()):
+                        if qualifier not in ("", "any", "native") and candidate.architecture not in (qualifier, "all"):
+                            continue
+                        if operator and (not provided_version or not apt_pkg.check_dep(provided_version, operator, version)):
+                            continue
+                        if candidate != identity:
+                            graph[identity].add(candidate)
+
+    groups, reverse = _dependency_order(graph)
+    def label(identity):
+        return f"{identity.name}:{identity.architecture}={identity.version}"
+
     with report_path.open("w", encoding="utf-8") as report:
         report.write("# Downloaded archives; sizes are compressed .deb bytes, not installed or incremental ISO size.\n")
-        report.write("bytes\tMiB\tpackage\tversion\tarchitecture\tselection\n")
-        for size, identity, selection in rows:
-            report.write(
-                f"{size}\t{size / 1048576:.2f}\t{identity.name}\t"
-                f"{identity.version}\t{identity.architecture}\t{selection}\n"
-            )
+        report.write("# Dependencies precede dependents; packages in the same group may form a cycle.\n")
+        report.write("# Possible required-by relationships come from package metadata, not APT's chosen alternatives.\n")
+        report.write("group\tbytes\tMiB\tpackage\tversion\tarchitecture\tselection\tpossible_required_by\tdeclared_dependencies\n")
+        for number, group in enumerate(groups, 1):
+            for identity in group:
+                size, control = packages[identity]
+                selection = "selected" if identity in selected else "dependency"
+                required_by = "; ".join(label(item) for item in sorted(reverse[identity]))
+                declared = "; ".join(
+                    f"{field}: {' '.join(control[field].split())}"
+                    for field in ("Pre-Depends", "Depends") if control.get(field)
+                )
+                report.write(
+                    f"{number}\t{size}\t{size / 1048576:.2f}\t{identity.name}\t"
+                    f"{identity.version}\t{identity.architecture}\t{selection}\t"
+                    f"{required_by}\t{declared}\n"
+                )
 
 
 def add_packages_to_pool(archive_dirs: Iterable[Path], pool: Path):

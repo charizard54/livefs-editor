@@ -22,7 +22,7 @@ def download_repository_packages(
         work, base, Path(source_root) / "etc/apt", ctxt.get_arch(),
         packages, exclude_packages)
     if report_path is not None:
-        write_package_report(work / "archives", Path(report_path), selected)
+        write_package_report(work / "archives", Path(report_path), selected, ctxt.get_arch())
     ctxt._cache.setdefault(REPOSITORY_PACKAGE_ARCHIVES_CACHE_KEY, []).append(
         work / "archives")
 

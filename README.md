@@ -266,9 +266,13 @@ versions matching that name and architecture.
 `exclude_packages` uses the same selector format to omit direct selections.
 Excluded packages can still be downloaded if another package depends on them;
 packages already on the base ISO are not removed. A supplied `report_path`
-receives a tab-separated, largest-first list of downloaded `.deb` archive
-sizes in bytes and MiB, identities, and whether each was directly selected or
-downloaded as a dependency. Sizes are compressed archive sizes, not installed
+receives a tab-separated list of downloaded `.deb` archive sizes in bytes and
+MiB, identities, and whether each was directly selected or downloaded as a
+dependency. Packages are ordered dependencies first; cyclic dependencies share
+a group. The report includes declared dependencies and possible dependents
+inferred from the downloaded packages, including matching alternative and
+virtual providers. These are possible relationships, not necessarily the
+alternatives selected by APT. Sizes are compressed archive sizes, not installed
 sizes or guaranteed additional ISO space; the base ISO may already contain
 some of these packages.
 Private repository credentials are read from `source_root/etc/apt/auth.conf.d`.
