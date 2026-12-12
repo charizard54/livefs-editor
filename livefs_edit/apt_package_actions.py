@@ -6,17 +6,23 @@ from .apt_packages import (
     AptPackageDownloader,
     REPOSITORY_PACKAGE_ARCHIVES_CACHE_KEY,
     add_packages_to_pool,
+    write_package_report,
 )
 
 
 @register_action()
-def download_repository_packages(ctxt, source_root, packages: Sequence[str] = ()):
+def download_repository_packages(
+        ctxt, source_root, packages: Sequence[str] = (),
+        exclude_packages: Sequence[str] = (), report_path=None):
     from .actions import get_squash_names
 
     base = Path(ctxt.edit_squashfs(get_squash_names(ctxt)[0]))
     work = Path(ctxt.tmpdir())
-    AptPackageDownloader().download(
-        work, base, Path(source_root) / "etc/apt", ctxt.get_arch(), packages)
+    selected = AptPackageDownloader().download(
+        work, base, Path(source_root) / "etc/apt", ctxt.get_arch(),
+        packages, exclude_packages)
+    if report_path is not None:
+        write_package_report(work / "archives", Path(report_path), selected)
     ctxt._cache.setdefault(REPOSITORY_PACKAGE_ARCHIVES_CACHE_KEY, []).append(
         work / "archives")
 

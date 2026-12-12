@@ -253,7 +253,8 @@ description of that action.
 
 ### download-repository-packages
 
-**arguments**: `source_root`, `packages` (optional list)
+**arguments**: `source_root`, `packages` (optional list), `exclude_packages`
+(optional list), `report_path` (optional host path)
 
 Download packages from the deb822 repositories in
 `source_root/etc/apt/sources.list.d`, together with their hard dependencies.
@@ -262,6 +263,14 @@ signed APT indexes refreshed. By default, download all indexed packages for
 the ISO architecture and `all`. To select packages, pass names in the form
 `package[:architecture][=version]`; omitting the version selects all indexed
 versions matching that name and architecture.
+`exclude_packages` uses the same selector format to omit direct selections.
+Excluded packages can still be downloaded if another package depends on them;
+packages already on the base ISO are not removed. A supplied `report_path`
+receives a tab-separated, largest-first list of downloaded `.deb` archive
+sizes in bytes and MiB, identities, and whether each was directly selected or
+downloaded as a dependency. Sizes are compressed archive sizes, not installed
+sizes or guaranteed additional ISO space; the base ISO may already contain
+some of these packages.
 Private repository credentials are read from `source_root/etc/apt/auth.conf.d`.
 The downloaded packages remain in the edit context for the following action.
 

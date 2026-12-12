@@ -60,11 +60,12 @@ class AptPackageDownloader:
         self.runner = runner
         self.apt_helper = apt_helper
 
-    def download(self, work, base, apt, architecture, selectors=()):
+    def download(self, work, base, apt, architecture, selectors=(), excludes=()):
         from debian.deb822 import Deb822
         import apt_pkg
 
         selectors = tuple(PackageSelector.parse(value) for value in selectors)
+        excludes = tuple(PackageSelector.parse(value) for value in excludes)
         repositories = self._enabled_binary_repositories(apt, Deb822)
         if not repositories:
             raise ValueError("No enabled binary APT repositories configured")
@@ -96,8 +97,14 @@ class AptPackageDownloader:
             architecture,
             selectors,
         )
+        selected = {
+            identity: package for identity, package in packages.items()
+            if not any(selector.matches(identity) for selector in excludes)
+        }
+        if not selected:
+            raise ValueError("No binary packages remain after applying exclusions")
 
-        for identity, package in packages.items():
+        for identity, package in selected.items():
             filename = (
                 f"{identity.name}_{apt_pkg.quote_string(identity.version, ':')}_"
                 f"{identity.architecture}.deb")
@@ -115,7 +122,7 @@ class AptPackageDownloader:
 
         preferences_path = base / "etc/apt/preferences"
         base_preferences = preferences_path.read_text() if preferences_path.exists() else ""
-        for identity in packages:
+        for identity in selected:
             self._write_preferences(
                 work / "preferences", packages, identity, base_preferences)
             target = (
@@ -123,6 +130,7 @@ class AptPackageDownloader:
                 if identity.architecture == "all"
                 else f"{identity.name}:{identity.architecture}={identity.version}")
             self._download_dependencies(identity.name, target, env)
+        return set(selected)
 
     @staticmethod
     def _enabled_binary_repositories(apt, deb822):
@@ -287,6 +295,22 @@ def package_sha256(path):
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def write_package_report(archive_dir: Path, report_path: Path, selected):
+    rows = []
+    for path in archive_dir.glob("*.deb"):
+        identity = package_identity(path)
+        rows.append((path.stat().st_size, identity, "selected" if identity in selected else "dependency"))
+    rows.sort(key=lambda row: (-row[0], row[1]))
+    with report_path.open("w", encoding="utf-8") as report:
+        report.write("# Downloaded archives; sizes are compressed .deb bytes, not installed or incremental ISO size.\n")
+        report.write("bytes\tMiB\tpackage\tversion\tarchitecture\tselection\n")
+        for size, identity, selection in rows:
+            report.write(
+                f"{size}\t{size / 1048576:.2f}\t{identity.name}\t"
+                f"{identity.version}\t{identity.architecture}\t{selection}\n"
+            )
 
 
 def add_packages_to_pool(archive_dirs: Iterable[Path], pool: Path):
