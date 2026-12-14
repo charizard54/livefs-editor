@@ -7,9 +7,10 @@ from .action_registry import register_action
 
 
 @register_action()
-def replace_kernel(ctxt, flavor, preserve_layers=False):
+def replace_kernel(ctxt, flavor, preserve_layers: bool = False):
     from .actions import (
         LayerfsLoc,
+        _find_file_in_initrd,
         add_debs_to_pool,
         cache_for_dir,
         download_missing_pool_debs,
@@ -63,7 +64,7 @@ def replace_kernel(ctxt, flavor, preserve_layers=False):
         new_squash_path = ctxt.p(f"new/iso/casper/{squash_name}.squashfs")
 
         def repack_kernel_layer():
-            for directory in ("var/lib/apt", "etc/apt", "var/cache/apt"):
+            for directory in ("var/lib/apt", "etc/apt"):
                 rm_f(os.path.join(new_kernel_layer.upperdir, directory))
             if not preserve_layers:
                 ctxt.run(["rm", new_squash_path])
@@ -133,11 +134,8 @@ echo 'LazyUnmount=yes' >> /run/systemd/system/usr-lib-modules.mount.d/lazy.conf
     env = os.environ.copy()
     env["DEBIAN_FRONTEND"] = "noninteractive"
     env["LANG"] = "C.UTF-8"
-    try:
-        ctxt.run([*apt_command, "update"])
-        ctxt.run([*apt_command, "install", "-y", meta_package], env=env)
-    finally:
-        ctxt.umount(media_mount)
+    ctxt.run([*apt_command, "update"])
+    ctxt.run([*apt_command, "install", "-y", meta_package], env=env)
 
     [old_kernel] = glob.glob(ctxt.p("old/iso/casper/vmlinu?"))
     [kernel] = glob.glob(new_kernel_layer.p(f"boot/vmlinu?-*{flavor}*"))
@@ -151,27 +149,21 @@ echo 'LazyUnmount=yes' >> /run/systemd/system/usr-lib-modules.mount.d/lazy.conf
 
     initrd_dir = ctxt.tmpdir()
     ctxt.run(["unmkinitramfs", ctxt.p("new/iso/casper/initrd"), initrd_dir])
-    unpacked_initrd = Path(initrd_dir)
-    uuid_conf = unpacked_initrd / "conf/uuid.conf"
-    if not uuid_conf.exists():
-        uuid_conf = next(
-            (
-                path / "conf/uuid.conf"
-                for path in sorted(unpacked_initrd.iterdir(), reverse=True)
-                if path.is_dir() and (path / "conf/uuid.conf").exists()
-            ),
-            None,
-        )
+    uuid_conf = _find_file_in_initrd(
+        ctxt, "conf/uuid.conf", unpacked_dir=initrd_dir)
     if uuid_conf is None:
         raise ValueError("uuid.conf not found in replacement initrd")
     if preserve_layers:
-        layer_conf = uuid_conf.parent / "conf.d/default-layer.conf"
+        layer_conf = Path(uuid_conf).parent / "conf.d/default-layer.conf"
         expected_layer = f"LAYERFS_PATH={squash_name}.squashfs"
-        if not layer_conf.is_file() or expected_layer not in layer_conf.read_text().splitlines():
+        if (
+            not layer_conf.is_file()
+            or expected_layer not in layer_conf.read_text().splitlines()
+        ):
             raise ValueError("Replacement initrd does not select the new kernel layer")
     ctxt.run([
         "mv",
-        str(uuid_conf),
+        uuid_conf,
         ctxt.p("new/iso/.disk/casper-uuid-custom"),
     ])
 

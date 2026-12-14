@@ -37,8 +37,11 @@ class LayerfsLoc(enum.Enum):
     INITRD = enum.auto()
 
 
-def _find_file_in_initrd(ctxt, relpath: str) -> Optional[str]:
-    dir = pathlib.Path(unpack_initrd(ctxt))
+def _find_file_in_initrd(
+        ctxt, relpath: str, unpacked_dir: Optional[str] = None) -> Optional[str]:
+    if unpacked_dir is None:
+        unpacked_dir = unpack_initrd(ctxt)
+    dir = pathlib.Path(unpacked_dir)
     potential_file = dir / relpath
     if potential_file.exists():
         return str(potential_file)
